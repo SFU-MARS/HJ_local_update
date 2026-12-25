@@ -6,6 +6,7 @@ A decomposition approximates a full Hamilton-Jacobi value function by combining 
 
 - Install [Optimized_dp](https://github.com/SFU-MARS/optimized_dp) (includes HeteroCL).
 - Run every command from the repository root. Scripts run as modules, e.g. `python -m numpy_impl.local_update_3d`.
+- The stationary BRT update (`stationary/`, see [below](#stationary-brt-seeded-local-update-of-a-primitive-union)) needs only numpy and numba, not Optimized_dp.
 
 ## Workflow
 
@@ -136,6 +137,57 @@ For intersection (reach), use `--combine intersection --dynamics_params '{"uMode
 
 All points are within 1e-6 of the direct computation (32-bit rounding), and numpy and HeteroCL are within 4.8e-7 of each other. numpy is not run at 21⁶. At 21⁶ (85.8 million points) each result file is 3.8 GB. The local update recomputes 28% of the point updates of the direct computation (239 of 858 million over the 10 steps); the whole HeteroCL script takes about 7 s and 5.2 GB: about 2 s reading the decomposition file and setting up the HeteroCL arrays, under 1 s for the local update, 2.8 s writing the 3.8 GB result. The comparison with the direct computation adds about 1.4 s (8.8 GB peak). The HeteroCL version corrects the decomposition result in place, so it only writes the updated points.
 
+## Stationary BRT: seeded local update of a primitive union
+
+The examples above are time-indexed: the decomposition gives the subsystem values at every time step, on the same grid and with the same solver as the full system, so they are exact away from the leaking set. `stationary/` handles the converged (stationary) avoid BRT of a union of **placed primitives**: one converged value table per obstacle face, shifted and rotated to the face, then interpolated onto the grid (tilted walls). It is used by [fast-brt](https://github.com/SFU-MARS/fast-brt) (`fast_brt.core.hj_local_update`).
+
+**Operator** (`stationary/operator.py`, `StationaryOperator`). Arrays have shape `(x, y, v, theta)`; the 3D Dubins car has a singleton `v` axis. One step at an interior node is a monotone first-order scheme: upwind x/y neighbors along the motion, the safety-maximizing turn (and acceleration), and the CFL time step that keeps every weight nonnegative:
+
+    S(W) = W + |cx| (W_x - W) + |cy| (W_y - W) + bt (max(W_theta-, W_theta+) - W) + bv (max(W_v-, W_v+) - W)
+    F(W) = min(ell, S(W))
+
+XY boundary nodes stay fixed, theta is periodic, and at a speed endpoint the missing neighbor is the node itself. `solve()` descends from the terminal to the fixed point of `F`.
+
+**Why a plain union is not enough.** The union `min_i P_i` is wrong at the leaking corners, where the joint avoidance needs controls that no single primitive uses. In addition, an interpolated primitive is not an exact fixed point anywhere: `F_i(P_i) != P_i` by a small amount at almost every node. Descending from the union would "repair" that placement error everywhere and touch the whole grid.
+
+**Offsets** (`stationary/seeded_update.py`, `seeded_solve`). Each node `j` keeps the one-step residual of its winning primitive `i* = argmin_i P_i,j` as a fixed offset:
+
+    c_j     = P_i*,j - min(ell_i*,j, S(P_i*)_j)
+    F~(W)_j = min(ell_j, min(ell_j, S(W)_j) + c_j)
+
+- Where the whole stencil of `j` has the same winner, the union is an exact fixed point of `F~`: nothing to update.
+- The union is always a supersolution of `F~` (`F~(B) <= B`), so it needs no upward stage or full-grid check before the descent.
+- `F~` is monotone, so the descent `W <- min(W, F~(W))` converges.
+- For exact primitives every `c_j` is 0 and `F~` is `F`: the result is the joint fixed point of the full solve.
+- `F~` commutes with constant shifts, so a calibrated safety margin can be subtracted after the update without changing where it runs.
+
+**Algorithm.** The seed is the set of nodes whose stencil sees a different winning primitive (`switching_seed`), the stationary version of `get_leaking_set`. A Jacobi active-set descent then evaluates only queued nodes; every committed change re-queues the node and the nodes whose stencil reads it. `c_j` is computed when node `j` is first visited, from the winner's values on its stencil. The update never sweeps the full grid. It spreads exactly as far as values change, which is not bounded in advance.
+
+```python
+from stationary import StationaryOperator, seeded_solve
+
+op = StationaryOperator((nx, ny, 1, nt), dx, dy, theta, [1.0], w_max=1.0, cfl=0.8)
+# values, terminals: (m, nx, ny, 1, nt), one placed primitive and its rectangle terminal per face
+W, stats = seeded_solve(op, values, terminals, tol=1e-6)
+stats["seed_nodes"], stats["visited_fraction"], stats["evaluations"]
+```
+
+**Accuracy.** With exact primitives the result equals the full solve. With placement error the result error stays proportional to it. In the smooth-perturbation test below it is about 5 times the perturbation, from accumulation along characteristics inside the updated region. No amplification grows with the amplitude, and the visited region grows by at most a few percent.
+
+### Tests
+
+```bash
+python -m pytest -q tests          # about a second, numpy and numba only
+```
+
+| Test (`tests/test_stationary.py`) | What it checks |
+|---|---|
+| `test_operator_descends_to_a_fixed_point` | `solve()` converges below the terminal, and one more step changes nothing |
+| `test_exact_primitives_reproduce_the_joint_solve` | Grid-aligned L-shaped walls: the union leaks (> 1e-2); the seeded update from exact primitives matches the full joint solve to 1e-9 without visiting the whole grid |
+| `test_single_primitive_needs_no_update` | One primitive: empty seed, no evaluation, values unchanged |
+| `test_smooth_placement_error_stays_bounded` | A smooth error of 1e-3 or 1e-2 on one primitive, including where its terminal is active: result error at most 10 times the error, visited region at most 20 % larger |
+| `test_switching_seed_marks_both_sides_and_wraps_theta` | The seed marks both sides of a winner change and wraps around in theta |
+
 ## Parameter Files
 
 Each local update reads its arguments from a JSON file in `numpy_impl/params/` or `hcl_impl/params/`, one per case and setting, e.g. `local_update_3d_intersection.json`. Every case takes the same arguments (`common/local_update_setup.py`), only the defaults differ. Keys are the argument names without `--`. Arguments given on the command line override the file, and `null` (in the file or on the command line) means not given. Unknown keys and invalid values stop the script with an error.
@@ -177,6 +229,9 @@ Compute scripts (`compute/direct_<dim>.py`, `compute/decomposition_<dim>.py`), t
                    config_{2d,3d,4d,6d}.py: grid, initial values, file names and local update defaults of each case
     numpy_impl/    numpy local updates: local_update_{2d,3d,4d,6d}.py, growing_region.py, params/
     hcl_impl/      HeteroCL local updates: local_update_{2d,3d,4d,6d}.py, growing_region.py, kernel_cache.py, params/
+    stationary/    stationary (converged) BRT: monotone operator (operator.py), seeded local update of a primitive
+                   union (seeded_update.py); numpy and numba only
+    tests/         tests of stationary/
     common/        shared code: local update arguments and setup (local_update_setup.py), HJSolver step and spatial
                    derivative (hj_update.py, spatial_deriv.py), leaking set, statistics, parameter files, union/intersection,
                    reading the large decomposition file straight into HeteroCL (npy_io.py),
